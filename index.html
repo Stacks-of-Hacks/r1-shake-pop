@@ -1,0 +1,517 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#120d08">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%23120d08'/%3E%3Cpath d='M3 7h10l-1.4 7H4.4z' fill='%23ffcc33'/%3E%3Ccircle cx='5' cy='5' r='1.6' fill='%23fff7df'/%3E%3Ccircle cx='8' cy='4' r='1.8' fill='%23fff7df'/%3E%3Ccircle cx='11' cy='5' r='1.5' fill='%23fff7df'/%3E%3C/svg%3E">
+<title>shake pop</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: #120d08;
+    overflow: hidden;
+    touch-action: none;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    outline: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game" role="img" aria-label="shake pop: shake the r1 to pop three kernels a shake. clear the box for a bonus. twenty seconds a round."></canvas>
+<script>
+(function () {
+  'use strict';
+
+  var cvs = document.getElementById('game');
+  var ctx = cvs.getContext('2d');
+
+  // ---- the world is a fixed 240 x 282 field (the r1 screen), scaled to fit ----
+  var W = 240, H = 282;
+  var ACCENT = '#ffcc33', ACCENT_DARK = '#c99312';
+  var INK = '#fff7df', DIM = '#9a8a6a', LINE = '#2a2117';
+  var FONT = '"Helvetica Neue", Helvetica, Arial, sans-serif';
+
+  var ROUND = 20;          // seconds a round lasts
+  var KERNELS = 6;         // kernels in the box
+  var PER_SHAKE = 3;       // kernels popped per shake
+  var SHAKE_SCORE = 3;     // points per shake
+  var CLEAR_BONUS = 5;     // bonus for emptying the box
+
+  var dpr = 1, scale = 1, offX = 0, offY = 0;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 3);
+    var vw = window.innerWidth || W;
+    var vh = window.innerHeight || H;
+    cvs.width = Math.round(vw * dpr);
+    cvs.height = Math.round(vh * dpr);
+    cvs.style.width = vw + 'px';
+    cvs.style.height = vh + 'px';
+    scale = Math.min(vw / W, vh / H);
+    offX = (vw - W * scale) / 2;
+    offY = (vh - H * scale) / 2;
+  }
+
+  // ---- state ----
+  var state = 'ready';   // ready | play | over
+  var score = 0;
+  var best = loadBest();
+  var kernels = KERNELS;
+  var timeLeft = ROUND;
+  var t = 0;
+  var overT = 0;
+  var shake = 0;
+  var pops = [];          // little popping kernels flying up
+  var boxBounce = 0;
+  var last = 0;
+
+  // ---- sound (tiny synth, no files) ----
+  var actx = null;
+  function tone(freq, to, dur, type, vol) {
+    try {
+      if (!actx) {
+        var AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        actx = new AC();
+      }
+      if (actx.state === 'suspended') { actx.resume(); }
+      var o = actx.createOscillator();
+      var g = actx.createGain();
+      o.type = type || 'square';
+      o.frequency.setValueAtTime(freq, actx.currentTime);
+      if (to) o.frequency.exponentialRampToValueAtTime(to, actx.currentTime + dur);
+      g.gain.setValueAtTime(vol || 0.04, actx.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.0001, actx.currentTime + dur);
+      o.connect(g); g.connect(actx.destination);
+      o.start(); o.stop(actx.currentTime + dur + 0.02);
+    } catch (e) { /* sound is optional */ }
+  }
+  function sfx(kind) {
+    if (kind === 'pop') tone(560, 880, 0.08, 'triangle', 0.05);
+    else if (kind === 'bonus') tone(700, 1400, 0.16, 'sine', 0.06);
+    else if (kind === 'end') tone(300, 120, 0.25, 'sawtooth', 0.05);
+  }
+
+  // ---- best score ----
+  function loadBest() {
+    try {
+      var v = window.localStorage.getItem('shakePop.best');
+      if (v) { var n = parseInt(v, 10); if (n > 0) return n; }
+    } catch (e) {}
+    return 0;
+  }
+  function saveBest() {
+    try { window.localStorage.setItem('shakePop.best', String(best)); } catch (e) {}
+    try {
+      if (window.creationStorage && window.creationStorage.plain) {
+        window.creationStorage.plain.setItem('shakePop.best', btoa(String(best)));
+      }
+    } catch (e) {}
+  }
+  try {
+    if (window.creationStorage && window.creationStorage.plain) {
+      window.creationStorage.plain.getItem('shakePop.best').then(function (v) {
+        if (typeof v === 'string' && v) {
+          var n = parseInt(atob(v), 10);
+          if (n > best) { best = n; }
+        }
+      }).catch(function () {});
+    }
+  } catch (e) {}
+
+  // ---- game flow ----
+  function reset() {
+    state = 'ready';
+    score = 0;
+    kernels = KERNELS;
+    timeLeft = ROUND;
+    pops = [];
+    boxBounce = 0;
+    shake = 0;
+  }
+
+  function beginPlay() {
+    state = 'play';
+    score = 0;
+    kernels = KERNELS;
+    timeLeft = ROUND;
+    pops = [];
+    boxBounce = 1;
+    sfx('pop');
+  }
+
+  function popKernels() {
+    var n = Math.min(PER_SHAKE, kernels);
+    for (var i = 0; i < n; i++) {
+      pops.push({
+        x: 120 + (Math.random() - 0.5) * 62,
+        y: 196 + (Math.random() - 0.5) * 20,
+        vx: (Math.random() - 0.5) * 90,
+        vy: -60 - Math.random() * 90,
+        r: 3 + Math.random() * 2.4,
+        life: 0.55 + Math.random() * 0.25,
+        age: 0
+      });
+    }
+    kernels -= n;
+    score += SHAKE_SCORE;
+    boxBounce = 1;
+    shake = 1;
+    sfx('pop');
+    if (kernels <= 0) {
+      kernels = KERNELS;
+      score += CLEAR_BONUS;
+      sfx('bonus');
+    }
+  }
+
+  function endRound() {
+    state = 'over';
+    overT = t;
+    if (score > best) { best = score; saveBest(); }
+    sfx('end');
+  }
+
+  function onShake() {
+    if (state === 'ready') { beginPlay(); return; }
+    if (state === 'play') { popKernels(); return; }
+    if (state === 'over' && t - overT > 0.6) { reset(); beginPlay(); }
+  }
+
+  function onTap() {
+    if (state === 'ready') { beginPlay(); return; }
+    if (state === 'over' && t - overT > 0.6) { reset(); beginPlay(); }
+  }
+
+  // ---- shake detection ----
+  // one shake is a jump of the acceleration vector past the threshold,
+  // with a cooldown so a single shake does not count twice.
+  var SHAKE_THRESHOLD = 0.55;
+  var SHAKE_COOLDOWN = 0.42;   // seconds
+  var shakeCool = 0;
+  var accelReady = false;
+
+  function onAccel(a) {
+    if (!a) return;
+    var x = +a.x || 0, y = +a.y || 0, z = +a.z || 0;
+    var v = Math.sqrt(x * x + y * y + z * z);
+    // at rest the vector reads about 1 (gravity); a shake pushes it away from 1
+    var mag = Math.abs(v - 1);
+    if (mag > SHAKE_THRESHOLD && shakeCool <= 0) {
+      shakeCool = SHAKE_COOLDOWN;
+      onShake();
+    }
+  }
+
+  function onDeviceMotion(e) {
+    var a = e && e.accelerationIncludingGravity;
+    if (!a) return;
+    // devicemotion is in m/s^2; scale so 9.81 reads as 1
+    onAccel({ x: a.x / 9.81, y: a.y / 9.81, z: a.z / 9.81 });
+  }
+
+  function startSensors() {
+    try {
+      var cs = window.creationSensors;
+      var acc = cs && cs.accelerometer;
+      if (acc && typeof acc.isAvailable === 'function') {
+        var res = acc.isAvailable();
+        if (res && typeof res.then === 'function') {
+          res.then(function (ok) {
+            if (ok && acc.start) {
+              try { acc.start(onAccel, { frequency: 60 }); accelReady = true; } catch (e) {}
+            }
+          }).catch(function () {});
+        } else if (res && acc.start) {
+          try { acc.start(onAccel, { frequency: 60 }); accelReady = true; } catch (e) {}
+        }
+      }
+    } catch (e) {}
+    try {
+      if (!accelReady && window.addEventListener) {
+        window.addEventListener('devicemotion', onDeviceMotion, false);
+      }
+    } catch (e) {}
+  }
+
+  // ---- update ----
+  function update(dt) {
+    t += dt;
+    if (shakeCool > 0) shakeCool = Math.max(0, shakeCool - dt);
+    if (shake > 0) shake = Math.max(0, shake - dt * 4);
+    if (boxBounce > 0) boxBounce = Math.max(0, boxBounce - dt * 4);
+
+    for (var i = 0; i < pops.length; i++) {
+      var p = pops[i];
+      p.age += dt;
+      p.vy += 420 * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+    }
+    while (pops.length && pops[0].age > pops[0].life) pops.shift();
+
+    if (state === 'play') {
+      timeLeft -= dt;
+      if (timeLeft <= 0) {
+        timeLeft = 0;
+        endRound();
+      }
+    }
+  }
+
+  // ---- drawing ----
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  function text(str, x, y, size, weight, color, align, alpha) {
+    ctx.save();
+    ctx.globalAlpha = alpha === undefined ? 1 : alpha;
+    ctx.fillStyle = color || INK;
+    ctx.textAlign = align || 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = (weight || 300) + ' ' + size + 'px ' + FONT;
+    ctx.fillText(str, x, y);
+    ctx.restore();
+  }
+
+  function kernel(x, y, r, fill) {
+    ctx.fillStyle = fill || INK;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = ACCENT;
+    ctx.beginPath();
+    ctx.arc(x - r * 0.18, y - r * 0.18, r * 0.55, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawBox() {
+    var cx = 120, top = 170, w = 92, h = 74;
+    var bob = boxBounce * 4;
+    ctx.save();
+    ctx.translate(cx, top + h + bob);
+
+    // box: slightly tapered, striped like a popcorn carton
+    ctx.beginPath();
+    ctx.moveTo(-w / 2, -h);
+    ctx.lineTo(w / 2, -h);
+    ctx.lineTo(w / 2 - 10, 0);
+    ctx.lineTo(-w / 2 + 10, 0);
+    ctx.closePath();
+    ctx.fillStyle = '#7a1f1f';
+    ctx.fill();
+    ctx.save();
+    ctx.clip();
+    ctx.fillStyle = '#b32a2a';
+    for (var s = -w; s < w; s += 16) {
+      ctx.fillRect(s, -h, 8, h);
+    }
+    ctx.restore();
+    ctx.strokeStyle = ACCENT_DARK;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // kernels still in the box
+    var left = kernels;
+    var row = 0, col = 0;
+    for (var i = 0; i < left; i++) {
+      col = i % 3;
+      row = Math.floor(i / 3);
+      kernel(-22 + col * 22, -h + 16 + row * 20, 8);
+    }
+    ctx.restore();
+  }
+
+  function drawPops() {
+    for (var i = 0; i < pops.length; i++) {
+      var p = pops[i];
+      var a = 1 - p.age / p.life;
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, a);
+      kernel(p.x, p.y, p.r, INK);
+      ctx.restore();
+    }
+  }
+
+  function drawHud() {
+    if (state !== 'play') return;
+    text(String(score), 18, 30, 30, 200, INK, 'left');
+    text(Math.ceil(timeLeft) + 's', W - 18, 30, 16, 300, timeLeft <= 5 ? ACCENT : DIM, 'right');
+    // tiny progress bar along the bottom
+    var bw = W - 36;
+    ctx.fillStyle = '#2a2117';
+    ctx.fillRect(18, H - 14, bw, 4);
+    ctx.fillStyle = ACCENT;
+    ctx.fillRect(18, H - 14, bw * Math.max(0, timeLeft / ROUND), 4);
+  }
+
+  function drawReady() {
+    text('shake pop', W / 2, 62, 44, 200, INK);
+    text('shake to pop', W / 2, 106, 15, 300, ACCENT);
+    text('3 a shake · clear the box for +5', W / 2, 128, 11, 300, DIM);
+    var a = 0.55 + 0.35 * Math.sin(t * 4);
+    text('tap to start', W / 2, 248, 14, 300, INK, 'center', a);
+    if (best > 0) text('best ' + best, W / 2, 270, 11, 300, DIM);
+    ctx.save();
+    ctx.globalAlpha = 0.55;
+    drawBox();
+    ctx.restore();
+  }
+
+  function drawOver() {
+    ctx.fillStyle = 'rgba(18,13,8,0.72)';
+    ctx.fillRect(0, 0, W, H);
+
+    text('TIME!', W / 2, 62, 46, 200, ACCENT);
+    text(String(score), W / 2, 130, 68, 200, INK);
+    text('best ' + best, W / 2, 186, 13, 300, best === score && score > 0 ? ACCENT : DIM);
+    var a = 0.55 + 0.35 * Math.sin(t * 5);
+    text('shake or tap to replay', W / 2, 232, 14, 300, INK, 'center', a);
+  }
+
+  function render() {
+    var vw = cvs.width / dpr, vh = cvs.height / dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#120d08';
+    ctx.fillRect(0, 0, vw, vh);
+
+    ctx.setTransform(dpr * scale, 0, 0, dpr * scale, dpr * offX, dpr * offY);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, W, H);
+    ctx.clip();
+
+    // warm backdrop disc
+    ctx.fillStyle = '#1c1409';
+    ctx.beginPath();
+    ctx.arc(W * 0.5, H * 0.62, 96, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (shake > 0) {
+      ctx.translate((Math.random() - 0.5) * 4 * shake, (Math.random() - 0.5) * 4 * shake);
+    }
+
+    if (state !== 'over') drawBox();
+    drawPops();
+    drawHud();
+
+    if (state === 'ready') drawReady();
+    else if (state === 'over') drawOver();
+
+    ctx.restore();
+
+    // thin frame so the 240 x 282 field reads as a screen even in a big window
+    ctx.setTransform(dpr * scale, 0, 0, dpr * scale, dpr * offX, dpr * offY);
+    ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(0.5, 0.5, W - 1, H - 1);
+  }
+
+  function frame(now) {
+    if (!last) last = now;
+    var dt = (now - last) / 1000;
+    last = now;
+    if (dt > 0.05) dt = 0.05;
+    if (dt < 0) dt = 0;
+    update(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+
+  // ---- input ----
+  // One physical tap can arrive as several events (pointerdown, touchstart,
+  // mousedown, click) or as the r1's own hardware events (sideClick, scroll,
+  // scrollUp, scrollDown). Every kind advances, and a short debounce keeps one
+  // physical tap from counting twice.
+  var lastInput = -1e9;
+  function inputTime() {
+    return (window.performance && typeof window.performance.now === 'function')
+      ? window.performance.now() : Date.now();
+  }
+  function onInput(e) {
+    if (e && e.preventDefault && e.cancelable !== false) {
+      try { e.preventDefault(); } catch (err) {}
+    }
+    var now = inputTime();
+    if (now - lastInput < 35) return;
+    lastInput = now;
+    onTap();
+  }
+
+  function bindTap(target, type, opts) {
+    if (!target || !target.addEventListener) return;
+    target.addEventListener(type, onInput, opts || { passive: false });
+  }
+
+  var TAP_EVENTS = ['pointerdown', 'touchstart', 'mousedown', 'click'];
+  for (var ti = 0; ti < TAP_EVENTS.length; ti++) {
+    bindTap(window, TAP_EVENTS[ti]);
+    bindTap(document, TAP_EVENTS[ti]);
+  }
+
+  bindTap(window, 'wheel');
+  var R1_EVENTS = ['sideClick', 'scroll', 'scrollUp', 'scrollDown'];
+  for (var ri = 0; ri < R1_EVENTS.length; ri++) {
+    bindTap(window, R1_EVENTS[ri], false);
+    bindTap(document, R1_EVENTS[ri], false);
+  }
+
+  window.addEventListener('keydown', function (e) {
+    var k = e.key || '';
+    if (k === ' ' || k === 'Spacebar' || k === 'ArrowUp' || k === 'w' || k === 'W' || e.code === 'Space' || e.code === 'ArrowUp') {
+      if (e.preventDefault) e.preventDefault();
+      onInput(e);
+    }
+  });
+
+  window.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+  window.addEventListener('dblclick', function (e) { e.preventDefault(); });
+
+  window.addEventListener('resize', resize);
+  window.addEventListener('orientationchange', function () { setTimeout(resize, 60); });
+
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) { last = 0; }
+  });
+
+  // small handle used for testing and for anything that wants to drive the game
+  window.shakePop = {
+    start: beginPlay,
+    shake: onShake,
+    getState: function () { return state; },
+    getScore: function () { return score; },
+    getBest: function () { return best; },
+    getKernels: function () { return kernels; },
+    getTimeLeft: function () { return timeLeft; },
+    world: { W: W, H: H }
+  };
+
+  resize();
+  reset();
+  startSensors();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
