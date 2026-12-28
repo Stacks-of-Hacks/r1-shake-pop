@@ -106,6 +106,21 @@
     else if (kind === 'end') tone(300, 120, 0.25, 'sawtooth', 0.05);
   }
 
+  // ---- vibration (r1 vibration capability, navigator.vibrate where available) ----
+  function vibrate(kind) {
+    var ms = kind === 'bonus' ? [18, 35, 24] : kind === 'end' ? 70 : 14;
+    try {
+      var cs = window.creationSensors;
+      var vib = cs && (cs.vibration || cs.vibrator);
+      if (vib && typeof vib.vibrate === 'function') { vib.vibrate(ms); return; }
+    } catch (e) {}
+    try {
+      if (window.navigator && typeof window.navigator.vibrate === 'function') {
+        window.navigator.vibrate(ms);
+      }
+    } catch (e) {}
+  }
+
   // ---- best score ----
   function loadBest() {
     try {
@@ -172,10 +187,12 @@
     boxBounce = 1;
     shake = 1;
     sfx('pop');
+    vibrate('pop');
     if (kernels <= 0) {
       kernels = KERNELS;
       score += CLEAR_BONUS;
       sfx('bonus');
+      vibrate('bonus');
     }
   }
 
@@ -184,6 +201,7 @@
     overT = t;
     if (score > best) { best = score; saveBest(); }
     sfx('end');
+    vibrate('end');
   }
 
   function onShake() {
